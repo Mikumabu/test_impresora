@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Imprimir en RPP02N</title>
+  <style>
+    body { font-family: sans-serif; padding: 20px; max-width: 480px; margin: auto; }
+    button { display: block; width: 100%; padding: 14px; margin: 8px 0; font-size: 16px; }
+    textarea { width: 100%; height: 260px; font-family: monospace; font-size: 13px; box-sizing: border-box; }
+    #estado { padding: 10px; background: #f1f1f1; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <h2>Impresión directa RPP02N</h2>
+  <p id="estado">Estado: desconectada</p>
+
+  <button id="btnSerial">1. Conectar (Bluetooth clásico, recomendado)</button>
+  <button id="btnBle">1. Conectar (Bluetooth LE, alternativa)</button>
+
+  <textarea id="texto"></textarea>
+  <button id="btnImprimir" disabled>2. Imprimir</button>
+
+  <script>
+    // La RPP02N usa Bluetooth clásico (perfil SPP). Chrome Android 137+ lo soporta vía Web Serial.
+    const SPP_UUID = '00001101-0000-1000-8000-00805f9b34fb';
+
+    // UUIDs BLE habituales en impresoras térmicas, solo para modelos con Bluetooth LE.
+    const BLE_SERVICIOS = [
+      '000018f0-0000-1000-8000-00805f9b34fb',
+      'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
+      '49535343-fe7d-4ae5-8fa9-9fafd205e455'
+    ];
+
+    // Página de códigos ESC/POS. 2 = PC850 en la mayoría de impresoras; si los acentos salen mal, prueba 16 o 19.
+    const CODEPAGE = 2;
+    const CP850 = {
+      'á': 0xA0, 'é': 0x82, 'í': 0xA1, 'ó': 0xA2, 'ú': 0xA3, 'ñ': 0xA4, 'Ñ': 0xA5,
+      'Á': 0xB5, 'É': 0x90, 'Í': 0xD6, 'Ó': 0xE0, 'Ú': 0xE9, 'ü': 0x81, 'Ü': 0x9A,
+      '¡': 0xAD, '¿': 0xA8, '°': 0xF8
+    };
+
+    const estadoEl = document.getElementById('estado');
+    const btnImprimir = document.getElementById('btnImprimir');
+    const textoEl = document.getElementById('texto');
+    let enviar = null; // función que envía bytes según el tipo de conexión activa
+
+    // 58 mm = 32 caracteres por línea con la fuente normal
+    textoEl.value = [
+      '         MI NEGOCIO',
+      '--------------------------------',
+      'Fecha: ' + new Date().toLocaleString('es-CL'),
+      '--------------------------------',
+      'Cant Producto             Total',
+      '1    Café americano      $2.000',
+      '2    Galleta             $1.500',
+      '--------------------------------',
+      'TOTAL                    $3.500',
+      '--------------------------------',
+      '    ¡Gracias por su compra!'
+    ].join('\n');
+
+    function setEstado(t) { estadoEl.textContent = 'Estado: ' + t; }
+
+    function listo(nombre) {
+      setEstado('conectada a ' + nombre);
+      btnImprimir.disabled = false;
+    }
+
+    function desconectada() {
+      enviar = null;
+      btnImprimir.disabled = true;
+      setEstado('desconectada');
+    }
+
+    // Opción recomendada: Bluetooth clásico (SPP) con Web Serial
+    document.getElementById('btnSerial').addEventListener('click', async () => {
+      if (!('serial' in navigator)) {
+        setEstado('este navegador no soporta Web Serial. Usa Chrome 137 o superior en Android.');
+        return;
+      }
+      try {
+        const port = await navigator.serial.requestPort({
+          filters: [{ bluetoothServiceClassId: SPP_UUID }],
+          allowedBluetoothServiceClassIds: [SPP_UUID]
+        });
+        await port.open({ baudRate: 9600 }); // En Bluetooth el baudRate se ignora, pero es obligatorio
+        port.addEventListener('disconnect', desconectada);
+        enviar = async (bytes) => {
+          const writer = port.writable.getWriter();
+          try { await writer.write(bytes); } finally { writer.releaseLock(); }
+        };
+        listo('impresora (Bluetooth clásico)');
+      } catch (e) {
+        setEstado('error: ' + e.message);
+        console.error(e);
+      }
+    });
+
+    // Alternativa: Bluetooth LE con Web Bluetooth (solo si tu unidad tiene BLE)
+    document.getElementById('btnBle').addEventListener('click', async () => {
+      if (!('bluetooth' in navigator)) {
+        setEstado('este navegador no soporta Web Bluetooth.');
+        return;
+      }
+      try {
+        const disp = await navigator.bluetooth.requestDevice({
+          acceptAllDevices: true,
+          optionalServices: BLE_SERVICIOS
+        });
+        setEstado(`conectando a ${disp.name || 'impresora'}...`);
+        disp.addEventListener('gattserverdisconnected', desconectada);
+        const servidor = await disp.gatt.connect();
+
+        let car = null;
+        for (const uuid of BLE_SERVICIOS) {
+          try {
+            const servicio = await servidor.getPrimaryService(uuid);
+            const cars = await servicio.getCharacteristics();
+            car = cars.find(c => c.properties.write || c.properties.writeWithoutResponse);
+            if (car) break;
+          } catch (e) { /* probar el siguiente UUID */ }
+        }
+        if (!car) throw new Error('la impresora no tiene servicio BLE de impresión. Usa la opción Bluetooth clásico.');
+
+        // BLE acepta bloques chicos: se envía de a 20 bytes
+        enviar = async (bytes) => {
+          for (let i = 0; i < bytes.length; i += 20) {
+            const bloque = bytes.slice(i, i + 20);
+            if (car.properties.writeWithoutResponse) await car.writeValueWithoutResponse(bloque);
+            else await car.writeValue(bloque);
+          }
+        };
+        listo(disp.name || 'impresora (BLE)');
+      } catch (e) {
+        setEstado('error: ' + e.message);
+        console.error(e);
+      }
+    });
+
+    // La impresora no entiende UTF-8: se convierte a PC850 para que salgan tildes y ñ
+    function codificar(texto) {
+      const out = [];
+      for (const ch of texto) {
+        const c = ch.charCodeAt(0);
+        if (c < 128) out.push(c);
+        else if (CP850[ch] !== undefined) out.push(CP850[ch]);
+        else out.push(0x3F); // '?' para caracteres no soportados
+      }
+      return out;
+    }
+
+    btnImprimir.addEventListener('click', async () => {
+      if (!enviar) return;
+      try {
+        const ESC = 0x1B;
+        const bytes = new Uint8Array([
+          ESC, 0x40,             // inicializar impresora
+          ESC, 0x74, CODEPAGE,   // seleccionar página de códigos
+          ...codificar(textoEl.value),
+          0x0A, 0x0A, 0x0A, 0x0A // avance de papel para cortar
+        ]);
+        await enviar(bytes);
+        setEstado('impresión enviada');
+      } catch (e) {
+        setEstado('error al imprimir: ' + e.message + '. Vuelve a conectar.');
+        console.error(e);
+      }
+    });
+  </script>
+</body>
+</html>
